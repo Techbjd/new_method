@@ -26,17 +26,40 @@ import os, sys, platform, shutil, subprocess, importlib
 
 # Thread/env limits set BEFORE torch is imported anywhere (speeds up CPU math,
 # avoids oversubscription when the GPU DataLoader workers spawn later).
-# Cap at 8: PyTorch gains little from more threads on these small graphs and
-# oversubscription on 32/64-core servers is slower, not faster.
-_NCPU = max(1, min(os.cpu_count() or 4, 8))
+# Cap at 80% of the visible cores: leave ~20% of the CPU free for the user's
+# other work (Kaggle/Colab UI, kernel, downloads). DL_CPU_BUDGET=0.6 can reserve
+# more; PyTorch gains little from >8 threads on these small graphs anyway.
+_CPU_TOTAL = max(1, os.cpu_count() or 4)
+try:
+    _CPU_BUDGET = min(0.95, max(0.25, float(os.environ.get("DL_CPU_BUDGET", "0.8"))))
+except (TypeError, ValueError):
+    _CPU_BUDGET = 0.8
+_NCPU = max(1, min(_CPU_TOTAL, 8, int(_CPU_TOTAL * _CPU_BUDGET)))
 os.environ.setdefault("OMP_NUM_THREADS", str(_NCPU))
 os.environ.setdefault("MKL_NUM_THREADS", str(_NCPU))
 os.environ.setdefault("NUMEXPR_NUM_THREADS", str(_NCPU))
+if _NCPU < _CPU_TOTAL:
+    print(f"[setup] CPU budget: {_NCPU}/{_CPU_TOTAL} threads "
+          f"({int(_CPU_BUDGET * 100)}%); {_CPU_TOTAL - _NCPU} left for other work")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+if sys.version_info < (3, 9):
+    print(f"[setup] WARNING: Python {sys.version.split()[0]} is old; Python >=3.9 is required "
+          "for current PyTorch/RDKit wheels. Install Python 3.10-3.12 and rerun.")
 
 def _pip(*args):
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q",
-                    "--disable-pip-version-check", *args], check=False)
+    """pip install with the current interpreter; tolerate old pip / root containers."""
+    base = [sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check"]
+    # --root-user-action exists only on pip >= 22.1; retry without it if rejected.
+    for extra in (["--root-user-action=ignore"], []):
+        try:
+            r = subprocess.run(base + extra + list(args), check=False)
+        except Exception:
+            continue
+        if r.returncode == 0:
+            return
+    print(f"[setup] pip could not install {args}; continuing (the notebook reports the "
+          "missing import with an install hint)")
 
 def _have(mod):
     try:
@@ -73,6 +96,14 @@ try:
     _accel = "CUDA" if _t.cuda.is_available() else "CPU"
     print(f"[setup] environment ready — python {sys.version.split()[0]} | torch {_t.__version__} "
           f"| {_accel} | {_NCPU} cpu threads")
+    _vers = []
+    for _m in ("numpy", "pandas", "sklearn", "rdkit", "torch_geometric"):
+        try:
+            _mod = __import__(_m)
+            _vers.append(f"{_m} {getattr(_mod, '__version__', '?')}")
+        except Exception:
+            pass
+    print("[setup] versions: " + " | ".join(_vers))
 except Exception as _e:
     print("[setup] environment ready, but torch import failed:", type(_e).__name__, _e)
 '''
@@ -85,8 +116,23 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+# Headless-safe plotting: save figures to PNG instead of requiring a display.
+# Kaggle/Colab override with DL_MPL_BACKEND=module_inline if they want inline plots.
+import matplotlib
+matplotlib.use(os.environ.get("DL_MPL_BACKEND", "Agg"))
 import matplotlib.pyplot as plt
+# Keep the notebook output clean and deterministic on every machine.
 warnings.filterwarnings("ignore")
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning, module="torch")
+try:
+    # RDKit emits its deprecation messages through the C++ logger, which the
+    # Python warnings module cannot silence. This is the supported switch.
+    from rdkit import RDLogger
+    RDLogger.DisableLog("rdApp.*")
+except Exception:
+    pass
 
 RANDOM_SEED = 57
 
@@ -114,6 +160,136 @@ OUT_DIR = Path("outputs") / "%%NB_ID%%" / OUT_TAG
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 print(f"[seed] RANDOM_SEED={RANDOM_SEED} | profile={PROFILE} | TASK={TASK} "
       f"| primary metric={PRIMARY_METRIC} | outputs -> {OUT_DIR}")
+
+# --- Data resolution (Kaggle / Colab / local) --------------------------------
+# Search order: local repo -> /kaggle/input/<dataset>/... -> cached copy in
+# ./data -> download from public GitHub mirrors (both retried, then a clear
+# error listing every attempted path). Downloaded CSVs are cached so a rerun
+# never re-fetches 16 MB, and Kaggle users can simply mount a dataset instead
+# of enabling Internet.
+import glob as _glob, shutil as _shutil, ssl as _ssl, tempfile as _tempfile
+import urllib.request as _urlreq, urllib.error as _urlerr
+DATA_CACHE = Path(os.environ.get("DL_DATA_DIR", "data"))
+try:
+    DATA_CACHE.mkdir(parents=True, exist_ok=True)
+except Exception as _e:
+    # Read-only cwd (e.g. /kaggle/input): fall back to a writable scratch dir.
+    print(f"[data] WARNING: cannot create {DATA_CACHE} ({_e}); using a temp cache")
+    _base = Path("/kaggle/working") if Path("/kaggle/working").is_dir() else Path(_tempfile.gettempdir())
+    DATA_CACHE = _base / "mdm2_data"
+    DATA_CACHE.mkdir(parents=True, exist_ok=True)
+GH_MIRRORS = (
+    # User priority: Arjun sir's ORIGINAL repo first for training + screening.
+    "https://raw.githubusercontent.com/arjunpahi/Natural_MDM2_Inhibitor_Discovery_using_ML/main",
+    "https://github.com/arjunpahi/Natural_MDM2_Inhibitor_Discovery_using_ML/raw/main",
+    # Free/public fallbacks: canonical single-source tree, then main.
+    "https://raw.githubusercontent.com/Techbjd/new_method/kaggle-single-source",
+    "https://github.com/Techbjd/new_method/raw/kaggle-single-source",
+    "https://raw.githubusercontent.com/Techbjd/new_method/main",
+    "https://github.com/Techbjd/new_method/raw/main",
+)
+
+def _data_candidates(name, extra=()):
+    """Every place a data file may live, in priority order (deduplicated)."""
+    roots = [Path.cwd(), Path.cwd().parent]
+    try:                                        # works in a .py runner, not a notebook
+        roots.append(Path(__file__).resolve().parent)
+    except Exception:
+        pass
+    cand = []
+    for r in roots:
+        # Canonical restructured tree first (00_data/training, 00_data/screening,
+        # 00_data/config), then the legacy Part_* / data/ layouts. This is what
+        # lets a local PC use its own checkout without the Kaggle data mirror.
+        cand += [str(r / name), str(r / "data" / name),
+                 str(r / "00_data" / name),
+                 str(r / "00_data" / "training" / name),
+                 str(r / "00_data" / "screening" / name),
+                 str(r / "00_data" / "config" / name)]
+    cand += [str(Path("/content") / name), str(Path("/content") / "00_data" / name),
+             str(Path("/content") / "00_data" / "training" / name),
+             str(Path("/content") / "00_data" / "screening" / name),
+             str(DATA_CACHE / name), *[str(Path(p)) for p in extra]]
+    # Kaggle datasets are mounted read-only under /kaggle/input/<dataset>/...
+    cand += sorted(_glob.glob(f"/kaggle/input/**/{name}", recursive=True))
+    seen, out = set(), []
+    for c in cand:
+        if c not in seen:
+            seen.add(c); out.append(c)
+    return out
+
+def _ssl_context():
+    try:
+        import certifi
+        return _ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return _ssl.create_default_context()
+
+def _download(url, dest, min_bytes):
+    tmp = dest.with_name(dest.name + ".part")
+    req = _urlreq.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+    ctx = (_ssl._create_unverified_context() if os.environ.get("DL_INSECURE_SSL") == "1"
+           else _ssl_context())
+    with _urlreq.urlopen(req, timeout=120, context=ctx) as src, open(tmp, "wb") as dst:
+        _shutil.copyfileobj(src, dst)
+    if tmp.stat().st_size < min_bytes:
+        raise IOError(f"only {tmp.stat().st_size} bytes downloaded (<{min_bytes})")
+    os.replace(tmp, dest)
+
+def resolve_data(name, url_paths, min_bytes=1024, extra_local=()):
+    """Return a local path for a data file; download + cache it if needed.
+
+    Works with no repository structure: current dir, parent dir, ./00_data,
+    ./data, /content, /kaggle/input/**, and public GitHub mirrors. Set
+    DL_DATA_DIR to choose the cache directory, DL_OFFLINE=1 to forbid network,
+    or DL_INSECURE_SSL=1 if a corporate TLS proxy breaks certificate checks.
+    """
+    if isinstance(url_paths, str):
+        url_paths = [url_paths]
+    tried = []
+    for c in _data_candidates(name, extra_local):
+        p = Path(c)
+        try:
+            if p.is_file() and p.stat().st_size >= min_bytes:
+                print(f"[data] using {p} ({p.stat().st_size / 1e6:.2f} MB)")
+                return str(p)
+            tried.append(f"{c} (missing or <{min_bytes} bytes)")
+        except Exception as e:
+            tried.append(f"{c} ({type(e).__name__})")
+    dest = DATA_CACHE / name
+    if dest.is_file() and dest.stat().st_size >= min_bytes:
+        print(f"[data] cached {dest}")
+        return str(dest)
+    if os.environ.get("DL_OFFLINE") == "1":
+        raise FileNotFoundError(
+            f"DL_OFFLINE=1 but {name} was not found locally. Tried:\n  " +
+            "\n  ".join(tried) + "\nPut the CSV in ./data/ or ./00_data/.")
+    for base in GH_MIRRORS:
+        for rel in url_paths:
+            url = f"{base}/{rel}"
+            for attempt in (1, 2):
+                try:
+                    _download(url, dest, min_bytes)
+                    print(f"[data] downloaded {url} -> {dest} "
+                          f"({dest.stat().st_size / 1e6:.2f} MB)")
+                    return str(dest)
+                except Exception as e:
+                    tried.append(f"{url} (attempt {attempt}: {type(e).__name__}: {str(e)[:90]})")
+                    try:
+                        dest.with_name(dest.name + ".part").unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    if attempt == 1:
+                        time.sleep(1.5)
+    hint = ""
+    if os.name != "nt":
+        hint = ("\nIf TLS certificate verification failed, retry with DL_INSECURE_SSL=1 "
+                "(only on a trusted network).")
+    raise FileNotFoundError(
+        f"Could not find/download {name}. Tried:\n  " + "\n  ".join(tried) + hint +
+        "\nOn Kaggle: enable Internet, or add a dataset containing this CSV "
+        "under /kaggle/input/ and rerun. On a local PC: put the CSV in ./data/."
+    )
 '''
 
 UTIL_SRC = r'''
@@ -134,7 +310,7 @@ try:
 except Exception:
     pass
 if DEVICE.type == "cpu":
-    torch.set_num_threads(_NCPU)                   # use every CPU core locally
+    torch.set_num_threads(_NCPU)                   # 80% CPU budget, 20% left free
 
 USE_AMP = DEVICE.type == "cuda"                    # mixed precision on GPU only
 
@@ -233,28 +409,22 @@ gpu_report("[S04]")
 
 LOAD_SRC = r'''
 # ## 5. Load the MDM2 Dataset (645 compounds) + EDA
-# Kaggle/Colab-safe: NO local repo structure required. Local copies are tried
-# first (when running inside this repo); otherwise the canonical CSV is
-# downloaded from Arjun sir's public GitHub repo. On Kaggle enable Internet.
-GITHUB_ARJUN = ("https://raw.githubusercontent.com/arjunpahi/"
-                "Natural_MDM2_Inhibitor_Discovery_using_ML/main")
-DATA_CANDIDATES = [
-    "../00_data/training/ro5_properties_filtered.csv",
-    "00_data/training/ro5_properties_filtered.csv",
-    "../Part_2/ro5_properties_filtered.csv",
-    "/content/00_data/training/ro5_properties_filtered.csv",
-    f"{GITHUB_ARJUN}/Part_2/ro5_properties_filtered.csv",
-]
-df = None
-for c in DATA_CANDIDATES:
-    try:
-        df = pd.read_csv(c)
-        print("[S05] loaded:", c)
-        break
-    except Exception:
-        continue
-assert df is not None, ("training CSV not found locally and the GitHub download failed — "
-                        "on Kaggle enable Internet in the notebook settings")
+# Kaggle/Colab-safe: local -> /kaggle/input/<dataset>/... -> cached download
+# from the public GitHub mirrors. No manual folder setup needed.
+import hashlib as _hashlib
+TRAIN_CSV_PATH = Path(resolve_data(
+    "ro5_properties_filtered.csv",
+    # Canonical single-source path first (works with the kaggle-single-source
+    # branch and the restructured main tree), then the legacy Part_2 path.
+    ["00_data/training/ro5_properties_filtered.csv",
+     "Part_2/ro5_properties_filtered.csv"],
+    min_bytes=10_000,
+    extra_local=["../00_data/training/ro5_properties_filtered.csv",
+                 "00_data/training/ro5_properties_filtered.csv",
+                 "../Part_2/ro5_properties_filtered.csv",
+                 "Part_2/ro5_properties_filtered.csv"],
+))
+df = pd.read_csv(TRAIN_CSV_PATH)
 assert len(df) == 645, f"expected 645 compounds, got {len(df)}"
 
 SMILES_COL, LABEL_COL, PIC50_COL = "canonical_smiles", "bioactivity_class", "pIC50"
@@ -263,6 +433,8 @@ y_cls_all = (df[LABEL_COL].astype(str).str.title() == "Active").astype(int).to_n
 y_reg_all = df[PIC50_COL].astype(float).to_numpy()
 print(f"[S05] {len(df)} compounds | Active {int(y_cls_all.sum())} / "
       f"Inactive {int((1 - y_cls_all).sum())} | pIC50 {y_reg_all.min():.2f}-{y_reg_all.max():.2f}")
+print(f"[S05] training data unchanged: {TRAIN_CSV_PATH} | bytes={TRAIN_CSV_PATH.stat().st_size} "
+      f"| sha256={_hashlib.sha256(TRAIN_CSV_PATH.read_bytes()).hexdigest()[:16]}")
 print("[S05] source: ChEMBL MDM2-p53 bioactivity -> 2,571 raw records -> 1,933 unique "
       "compounds -> 645 after Lipinski-RO5 filtering (Arjun sir pipeline, Part_2)")
 print("[S05] columns: molecule_chembl_id | canonical_smiles | bioactivity_class "
@@ -348,11 +520,57 @@ print(f"[S06] split: train {len(tr_idx)} | val {len(va_idx)} | test {len(test_id
       f"| Active tr/va/te = {y_cls_all[tr_idx].sum()}/{y_cls_all[va_idx].sum()}/{y_cls_all[test_idx].sum()}"
       f" | scaffold overlap train-test = "
       f"{len({scaffolds_all[i] for i in tr_idx} & {scaffolds_all[i] for i in test_idx})}"
-      f" | test Murcko scaffolds={len(_te_scaf)} largest={_te_scaf.most_common(3)}"
+      f" | test Murcko scaffolds={len(_te_scaf)} "
+      f"largest={[(str(_k), _v) for _k, _v in _te_scaf.most_common(3)]}"
       " | test scored ONCE (section 13)")
 if len(_te_scaf) <= 10:
     print("[S06][WARN] test set has very few Murcko scaffolds; high holdout AUC may "
           "reflect scaffold/series separation, not prospective molecule-level performance.")
+
+# --- duplication / leakage audit (read-only; does NOT change the official split) ---
+# The canonical Part_20 split is scaffold-disjoint for TEST but NOT for validation:
+# val is a stratified random 10% of the non-test remainder, so val analogues can
+# share a scaffold with train. Near-duplicates make validation early stopping and
+# model selection optimistic. This block measures that contamination so it can be
+# reported with every validation number (and explains train-vs-screening gaps).
+from rdkit.Chem import rdFingerprintGenerator
+from rdkit import DataStructs
+_fpgen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=1024)
+_fps_all = []
+for _s in smiles_all:
+    _m = Chem.MolFromSmiles(_s)
+    _fps_all.append(_fpgen.GetFingerprint(_m) if _m is not None else None)
+
+def _max_train_sim(idx, pool):
+    pool_fps = [_fps_all[j] for j in pool if _fps_all[j] is not None]
+    vals = np.zeros(len(idx), dtype=np.float32)
+    if not pool_fps:
+        return vals
+    for _k, _i in enumerate(idx):
+        if _fps_all[_i] is not None:
+            vals[_k] = max(DataStructs.BulkTanimotoSimilarity(_fps_all[_i], pool_fps))
+    return vals
+
+_val_sim = _max_train_sim(va_idx, tr_idx)
+_test_sim = _max_train_sim(test_idx, tr_idx)
+_scaf_tr = {scaffolds_all[i] for i in tr_idx}
+_scaf_va = {scaffolds_all[i] for i in va_idx}
+_scaf_te = {scaffolds_all[i] for i in test_idx}
+print(f"[S06] near-duplicate audit (Morgan r2/1024): "
+      f"train->val >=0.95 {int((_val_sim >= 0.95).sum())}/{len(va_idx)}, "
+      f">=0.90 {int((_val_sim >= 0.90).sum())}; "
+      f"train->test >=0.95 {int((_test_sim >= 0.95).sum())}/{len(test_idx)}, "
+      f">=0.90 {int((_test_sim >= 0.90).sum())}")
+print(f"[S06] scaffold overlap train-val={len(_scaf_tr & _scaf_va)} "
+      f"train-test={len(_scaf_tr & _scaf_te)} val-test={len(_scaf_va & _scaf_te)} "
+      "(train-val > 0 is expected in the canonical split and is reported, not hidden)")
+if (_val_sim >= 0.95).any():
+    print("[S06][WARN] validation contains near-duplicate analogues of training compounds. "
+          "Validation/early-stopping metrics are therefore optimistic; use "
+          "validation_package.py nested scaffold CV for an honest estimate.")
+if (_test_sim >= 0.90).any():
+    print("[S06][WARN] test contains >=0.90 Tanimoto analogues of training compounds; "
+          "report this next to the once-scored test metrics.")
 '''
 
 # --- graph featurizer block (mirrors 02_gnn_models/graph_featurizer.py) ------
@@ -1095,12 +1313,31 @@ PRETRAIN_T2_SRC = r'''
 WARM_START_NAME, WARM_START_SD, WARM_START_TAG = None, None, None
 from torch_geometric.data import Data, Batch
 
-import urllib.request, hashlib, shutil
+import urllib.request, hashlib, shutil, time
 
-# Default is a standard open-source chemistry corpus, NOT the screening COCONUT library.
-PRETRAIN_SOURCE = os.environ.get("DL_PRETRAIN_SOURCE", "zinc250k").strip().lower()
+# Default is AUTO: combine genuinely external, free chemistry corpora
+# (ZINC250k mirror in this repo + NPASS + NP Atlas + LOTUS + NP-MRD). Arjun sir's
+# repository provides ONLY the 645 MDM2 training CSV and the COCONUT screening
+# CSV — it does NOT contain ZINC or any other pretraining corpus. For that reason
+# the auto pool never reads Arjun's repo and never reads COCONUT or MDM2 labels.
+# Pretraining structures that exactly match, or are near-duplicates of, the 645
+# MDM2 training compounds are removed below so the supervised training set and
+# the self-supervised pretraining pool cannot clash or produce copy-paste scores.
+# Set DL_PRETRAIN_SOURCE explicitly (or DL_PRETRAIN_AUTO_SOURCES) to pin sources.
+PRETRAIN_SOURCE = os.environ.get("DL_PRETRAIN_SOURCE", "auto").strip().lower()
+AUTO_PRETRAIN_SOURCES = os.environ.get(
+    "DL_PRETRAIN_AUTO_SOURCES",
+    "zinc250k,npass_natural,np_atlas,lotus,npmrd",
+).strip()
 PRETRAIN_CACHE = Path(os.environ.get("DL_PRETRAIN_CACHE", str(OUT_DIR / "pretrain_cache")))
-PRETRAIN_CACHE.mkdir(parents=True, exist_ok=True)
+try:
+    PRETRAIN_CACHE.mkdir(parents=True, exist_ok=True)
+except Exception:
+    # Read-only working folder (Kaggle dataset mount): use a writable scratch dir.
+    PRETRAIN_CACHE = Path("/kaggle/working/mdm2_pretrain_cache") if Path("/kaggle/working").is_dir() \
+        else Path(_tempfile.gettempdir()) / "mdm2_pretrain_cache"
+    PRETRAIN_CACHE.mkdir(parents=True, exist_ok=True)
+    print(f"[S07b] pretrain cache redirected -> {PRETRAIN_CACHE}")
 
 _PRETRAIN_SOURCES = {
     # Free/open-source, no labels. Downloaded once and cached locally.
@@ -1119,10 +1356,69 @@ _PRETRAIN_SOURCES = {
         "desc": "ZINC250k (250k drug-like molecules, standard open-source MolCLR/JT-VAE benchmark; no labels)",
         "candidates": [
             str(PRETRAIN_CACHE / "250k_rndm_zinc_drugs_clean_3.csv"),
+            # Verified 200, 22.6 MB public mirror of the exact cached corpus.
+            "https://raw.githubusercontent.com/Techbjd/new_method/main/06_deep_learning_models/outputs/dl05/fast/pretrain_cache/250k_rndm_zinc_drugs_clean_3.csv",
             "https://raw.githubusercontent.com/aspuru-guzik-group/chemical_vae/master/models/zinc_properties/250k_rndm_zinc_drugs_clean_3.csv",
+            "https://github.com/aspuru-guzik-group/chemical_vae/raw/master/models/zinc_properties/250k_rndm_zinc_drugs_clean_3.csv",
+            "https://media.githubusercontent.com/media/aspuru-guzik-group/chemical_vae/master/models/zinc_properties/250k_rndm_zinc_drugs_clean_3.csv",
             "https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/250k_rndm_zinc_drugs_clean_3.csv",
         ],
         "smiles_col": "smiles",
+    },
+    "npass_natural": {
+        # Free natural-product structures (NPASS 3.0). No activity labels:
+        # only the structure column is read, never the activity/assay files.
+        "desc": "NPASS natural products (free, no activity labels used; not COCONUT)",
+        "candidates": [
+            str(PRETRAIN_CACHE / "NPASS3.0_naturalproducts_structure.txt"),
+            "https://bidd.group/NPASS/downloadFiles/NPASS3.0_naturalproducts_structure.txt",
+        ],
+        "smiles_col": "smiles",
+        "sep": "\t",
+    },
+    "np_atlas": {
+        # CC BY-NC 4.0 natural products, structures only (no activity data used).
+        "desc": "NP Atlas natural products (free, no labels used; not COCONUT)",
+        "candidates": [
+            str(PRETRAIN_CACHE / "NPAtlas_download.tsv"),
+            "https://www.npatlas.org/static/downloads/NPAtlas_download.tsv",
+        ],
+        "smiles_col": "compound_smiles",
+        "sep": "\t",
+    },
+    "lotus": {
+        # CC0 natural products. Plain .smi has NO header: SMILES is column 0.
+        "desc": "LOTUS natural products (free CC0, no labels used; not COCONUT)",
+        "candidates": [
+            str(PRETRAIN_CACHE / "lotus_smiles.smi"),
+            "https://lotus.naturalproducts.net/download/smiles",
+        ],
+        "smiles_col": 0,
+        "sep": "\t",
+        "cache_name": "lotus_smiles.smi",  # URL has no filename; keep a stable cache path
+    },
+    "npmrd": {
+        # CC BY-NC 4.0; all seven gz chunks are combined, not just the first.
+        "desc": "NP-MRD natural products (free, no labels used; not COCONUT)",
+        "candidates": [
+            str(PRETRAIN_CACHE / f"smiles_{a}_{b}.csv.gz")
+            for a, b in (
+                ("NP0000001", "NP0050000"), ("NP0050001", "NP0100000"),
+                ("NP0100001", "NP0150000"), ("NP0150001", "NP0200000"),
+                ("NP0200001", "NP0250000"), ("NP0250001", "NP0300000"),
+                ("NP0300001", "NP0350000"),
+            )
+        ] + [
+            f"https://np-mrd.org/system/downloads/current/smiles_{a}_{b}.csv.gz"
+            for a, b in (
+                ("NP0000001", "NP0050000"), ("NP0050001", "NP0100000"),
+                ("NP0100001", "NP0150000"), ("NP0150001", "NP0200000"),
+                ("NP0200001", "NP0250000"), ("NP0250001", "NP0300000"),
+                ("NP0300001", "NP0350000"),
+            )
+        ],
+        "smiles_col": "SMILES",
+        "combine": True,
     },
     "chembl_small": {
         "desc": "ChEMBL small molecule subset (open-source, no activity labels used for pretraining)",
@@ -1133,63 +1429,231 @@ _PRETRAIN_SOURCES = {
         "smiles_col": "canonical_smiles",
         "sep": "\t",
     },
+    "new_method_curated": {
+        # OPT-IN ONLY, NOT part of the default auto pool. These pools live in
+        # this repository (Techbjd/new_method), NOT in Arjun sir's repo, and
+        # they are MDM2-like by design — using them for pretraining would make
+        # DL_05 look like a copy of the supervised task. Only structures are
+        # read; activity labels and screening predictions never enter the loss.
+        "desc": "Techbjd/new_method Part_17 curated MDM2-like pools (opt-in, NOT Arjun's repo)",
+        "candidates": [],  # resolved below via resolve_data(), no user upload needed
+        "smiles_col": "canonical_smiles",
+    },
 }
 
-def _download_if_url(src, cache_dir=PRETRAIN_CACHE):
+def _download_if_url(src, cache_dir=PRETRAIN_CACHE, cache_name=None):
     if not str(src).startswith("http"):
         return src
-    name = Path(str(src).split("?")[0]).name or ("pretrain_" + hashlib.md5(src.encode()).hexdigest()[:12] + ".csv")
+    name = cache_name or Path(str(src).split("?")[0]).name or \
+        ("pretrain_" + hashlib.md5(src.encode()).hexdigest()[:12] + ".csv")
     dst = cache_dir / name
     if dst.exists() and dst.stat().st_size > 0:
         return str(dst)
     print(f"[S07b] downloading pretraining corpus: {src}")
-    try:
-        req = urllib.request.Request(src, headers={"User-Agent": "MDM2-DL-pretrain/1.0"})
-        with urllib.request.urlopen(req, timeout=120) as r, open(dst, "wb") as fh:
-            shutil.copyfileobj(r, fh)
-        print(f"[S07b] cached -> {dst} ({dst.stat().st_size/1e6:.1f} MB)")
-        return str(dst)
-    except Exception as e:
-        print(f"[S07b] download failed: {e}")
+    last = None
+    for attempt in range(1, 3):
         try:
-            if dst.exists(): dst.unlink()
-        except Exception:
-            pass
-        return None
+            req = urllib.request.Request(src, headers={"User-Agent": "MDM2-DL-pretrain/1.0"})
+            with urllib.request.urlopen(req, timeout=120) as r, open(dst, "wb") as fh:
+                shutil.copyfileobj(r, fh)
+            print(f"[S07b] cached -> {dst} ({dst.stat().st_size/1e6:.1f} MB)")
+            return str(dst)
+        except Exception as e:
+            last = e
+            try:
+                if dst.exists(): dst.unlink()
+            except Exception:
+                pass
+            if attempt < 2:
+                time.sleep(1.5)
+    print(f"[S07b] download failed after 2 attempts: {last}")
+    return None
+
+def _new_method_curated_pool():
+    """Opt-in SMILES from this repo's Part_17 pools; NOT Arjun sir's repo, no labels."""
+    sources = (
+        ("pretrain_mdm2like_20k.csv", ["Part_17/data/pretrain_mdm2like_20k.csv"], 1_000),
+        ("mdm2_chembl_smiles.csv", ["Part_17/data/mdm2_chembl_smiles.csv"], 1_000),
+        ("ro5_properties_filtered.csv", ["Part_2/ro5_properties_filtered.csv"], 10_000),
+    )
+    pool = []
+    for name, remote, min_b in sources:
+        try:
+            p = resolve_data(name, remote, min_bytes=min_b)
+            d = pd.read_csv(p, low_memory=False)
+            col = next((c for c in ("canonical_smiles", "smiles", "SMILES", "Smiles", "canonicalsmiles")
+                        if c in d.columns), None)
+            if col is None:
+                print(f"[S07b] {name}: no SMILES column; skipped for pretraining")
+                continue
+            vals = [str(s).strip() for s in d[col].dropna().tolist()]
+            vals = [s for s in vals if s and s.lower() != "nan"]
+            pool.extend(vals)
+            print(f"[S07b] new_method curated source {name}: {len(vals):,} unlabeled SMILES from {p}")
+        except Exception as e:
+            print(f"[S07b] new_method curated source {name} unavailable: {type(e).__name__}: {e}")
+    # deterministic de-duplication (first occurrence kept)
+    seen = set()
+    uniq = []
+    for s in pool:
+        if s not in seen:
+            seen.add(s)
+            uniq.append(s)
+    return uniq
+
+
+def _exclude_md2_from_pretrain(pool, tag):
+    """Never let a supervised MDM2 compound (or a near-analogue) into pretraining."""
+    if not pool:
+        return pool
+    try:
+        from rdkit import DataStructs
+        from rdkit.Chem import rdFingerprintGenerator
+        gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=1024)
+        train_canon, train_fps = set(), []
+        for s in smiles_all:                       # the unchanged 645-row training CSV
+            m = Chem.MolFromSmiles(str(s))
+            if m is None:
+                continue
+            train_canon.add(Chem.MolToSmiles(m))
+            train_fps.append(gen.GetFingerprint(m))
+        cut = float(os.environ.get("DL_PRETRAIN_NEAR_CUT", "0.95"))
+        kept, n_exact, n_near = [], 0, 0
+        for s in pool:
+            m = Chem.MolFromSmiles(str(s))
+            if m is None:
+                continue
+            c = Chem.MolToSmiles(m)
+            if c in train_canon:
+                n_exact += 1
+                continue
+            fp = gen.GetFingerprint(m)
+            if max(DataStructs.BulkTanimotoSimilarity(fp, train_fps)) >= cut:
+                n_near += 1
+                continue
+            kept.append(s)
+        print(f"[S07b] {tag}: removed {n_exact} exact MDM2 training structures and "
+              f"{n_near} near-analogues (Tanimoto r2/1024 >= {cut}) from pretraining")
+        return kept
+    except Exception as e:
+        print(f"[S07b] training-overlap filter failed ({e}); using exact-string filter only")
+        train_canon = set()
+        for s in smiles_all:
+            m = Chem.MolFromSmiles(str(s))
+            if m is not None:
+                train_canon.add(Chem.MolToSmiles(m))
+        kept = []
+        for s in pool:
+            m = Chem.MolFromSmiles(str(s))
+            if m is not None and Chem.MolToSmiles(m) not in train_canon:
+                kept.append(s)
+        return kept
 
 def load_pretrain_smiles(source=PRETRAIN_SOURCE):
+    if source == "auto":
+        # Combine several free/natural sources. No COCONUT, no MDM2 labels.
+        # A source that cannot be fetched is skipped; core training still runs.
+        alts = [s.strip() for s in AUTO_PRETRAIN_SOURCES.split(",") if s.strip()]
+        # Cap each source before the (quadratic) training-overlap filter so a
+        # fresh Kaggle run stays fast; raise with DL_PRETRAIN_AUTO_CAP if needed.
+        cap = int(os.environ.get("DL_PRETRAIN_AUTO_CAP", "20000"))
+        used, pooled = [], []
+        for i, alt in enumerate(alts):
+            try:
+                part, src = load_pretrain_smiles(alt)
+                if cap > 0 and len(part) > cap:
+                    part = list(np.random.RandomState(RANDOM_SEED + i)
+                                .choice(part, size=cap, replace=False))
+                pooled.extend(part)
+                used.append(f"{src}: {len(part):,} (capped from source)")
+            except Exception as e:
+                used.append(f"{alt}: failed ({type(e).__name__}: {e})")
+                print(f"[S07b] auto source {alt} failed: {e}")
+        if not pooled:
+            raise FileNotFoundError("No pretraining corpus available. Tried: " + "; ".join(used))
+        seen, uniq = set(), []
+        for s in pooled:
+            key = str(s).strip()
+            if key and key.lower() != "nan" and key not in seen:
+                seen.add(key)
+                uniq.append(key)
+        np.random.RandomState(RANDOM_SEED).shuffle(uniq)  # mix sources deterministically
+        print(f"[S07b] auto pretraining pool: {len(uniq):,} unique structures from " + " | ".join(used))
+        return uniq, "auto(" + ",".join(alts) + ")"
+    # Backward-compatible alias: the old name was misleading (Arjun's repo has
+    # no pretraining corpus). It now points at this repo's opt-in curated pools.
+    if source == "arjun_unlabeled":
+        print("[S07b] 'arjun_unlabeled' is deprecated/renamed -> 'new_method_curated' "
+              "(Arjun sir's repo has no ZINC/pretraining corpus)")
+        source = "new_method_curated"
+    if source == "new_method_curated":
+        pool = _new_method_curated_pool()
+        if not pool:
+            raise FileNotFoundError("new_method curated SMILES pool is empty")
+        print(f"[S07b] pretrain source: {source} | {_PRETRAIN_SOURCES[source]['desc']}")
+        print(f"[S07b] loaded {len(pool):,} SMILES (structures only, no labels/predictions)")
+        return pool, source
     spec = _PRETRAIN_SOURCES.get(source)
     if spec is None:
         # treat as path/URL
         spec = {"desc": f"custom source {source}", "candidates": [source], "smiles_col": "canonical_smiles"}
     last_err = None
+    want_cols = spec.get("smiles_col", "canonical_smiles")
+    want_cols = want_cols if isinstance(want_cols, (list, tuple)) else [want_cols]
+    wanted = []
+    read_files = set()
     for cand in spec["candidates"]:
-        resolved = _download_if_url(cand)
-        if resolved is None:
+        resolved = _download_if_url(cand, cache_name=spec.get("cache_name"))
+        if resolved is None or str(resolved) in read_files:
             continue
+        # Do NOT mark the path as read here. A URL candidate downloads to the
+        # same cache path as an earlier local candidate; marking it now would
+        # skip the just-downloaded file (the "No pretraining SMILES" bug).
         try:
             sep = spec.get("sep", ",")
             dfp = pd.read_csv(resolved, sep=sep, low_memory=False)
-            col = spec["smiles_col"]
-            if col not in dfp.columns:
-                # common fallbacks
-                for alt in ["canonical_smiles", "smiles", "SMILES", "Smiles"]:
-                    if alt in dfp.columns:
+            col = None
+            for want in want_cols:
+                if isinstance(want, int) and want < dfp.shape[1]:
+                    col = want; break
+                if isinstance(want, str) and want in dfp.columns:
+                    col = want; break
+            if col is None:
+                # Common fallbacks, including header-less SMILES files.
+                for alt in ["canonical_smiles", "smiles", "SMILES", "Smiles", "compound_smiles", 0, 1]:
+                    if isinstance(alt, int) and alt < dfp.shape[1]:
                         col = alt; break
-            if col not in dfp.columns:
+                    if isinstance(alt, str) and alt in dfp.columns:
+                        col = alt; break
+            if col is None:
                 continue
-            pool = dfp[col].dropna().astype(str).tolist()
-            pool = [s for s in pool if s and s.lower() != "nan"]
-            if pool:
-                print(f"[S07b] pretrain source: {source} | {spec['desc']}")
-                print(f"[S07b] loaded {len(pool):,} SMILES from {resolved} (col={col})")
-                return pool, source
+            series = dfp.iloc[:, col] if isinstance(col, int) else dfp[col]
+            vals = [str(s).strip() for s in series.dropna().tolist()]
+            vals = [s for s in vals if s and s.lower() != "nan"]
+            if not vals:
+                continue
+            read_files.add(str(resolved))  # only after a successful read
+            wanted.extend(vals)
+            print(f"[S07b] pretrain source: {source} | {spec['desc']}")
+            print(f"[S07b] loaded {len(vals):,} SMILES from {resolved} (col={col})")
+            if not spec.get("combine", False):
+                break
         except Exception as e:
             last_err = e
             continue
-    raise FileNotFoundError(f"No pretraining SMILES found for source={source}; last_err={last_err}")
+    if not wanted:
+        raise FileNotFoundError(f"No pretraining SMILES found for source={source}; last_err={last_err}")
+    seen, uniq = set(), []
+    for s in wanted:
+        if s not in seen:
+            seen.add(s)
+            uniq.append(s)
+    return uniq, source
 
 _pool, _src_used = load_pretrain_smiles(PRETRAIN_SOURCE)
+_pool = _exclude_md2_from_pretrain(_pool, str(_src_used))
+if not _pool:
+    raise FileNotFoundError("Pretraining pool is empty after removing MDM2 training structures")
 
 N_PRETRAIN = int(os.environ.get("DL_PRETRAIN_MAX", 1500 if SMOKE else (4000 if FAST else 30000)))
 PRE_EPOCHS = 2 if SMOKE else (3 if FAST else 30)
@@ -1285,7 +1749,7 @@ ENGINE_SRC = r'''
 # ## 8. Training Engine — validation-only early stopping, AMP, grad clipping
 import copy
 
-EPOCHS = 3 if SMOKE else (8 if FAST else 150)
+EPOCHS = max(1, int(os.environ.get("DL_EPOCHS", 3 if SMOKE else (8 if FAST else 150))))
 PATIENCE = 2 if SMOKE else (4 if FAST else 15)
 BATCH_GRAPH = auto_batch(64 if DEVICE.type == "cpu" else 128)
 BATCH_ARRAY = auto_batch(128 if DEVICE.type == "cpu" else 256)
@@ -1488,7 +1952,9 @@ FT_SRC = r'''
 # ladder (4 stages x N candidates) is only for the original 23 unless explicitly asked.
 FT_MODELS = (list(DL_MODELS) if os.environ.get("DL_EXTRA_FT", "0") == "1" else
              [n for n in DL_MODELS if n not in EXTRA_REGISTRY])  # trim to fine-tune fewer
-FT_EPOCHS, FT_PATIENCE = (3, 2) if SMOKE else ((5, 3) if FAST else (60, 8))
+FT_EPOCHS = max(1, int(os.environ.get("DL_FT_EPOCHS",
+                                     3 if SMOKE else (5 if FAST else 60))))
+FT_PATIENCE = 2 if SMOKE else (3 if FAST else 8)
 LR_STAGE = [1e-3] if SMOKE else ([1e-3, 5e-4] if FAST else [1e-3, 5e-4, 3e-4, 1e-4])
 DO_STAGE = ([(0.2, 0.0)] if SMOKE else
             ([(0.1, 0.0), (0.3, 0.0)] if FAST else
@@ -1530,6 +1996,28 @@ for name in FT_MODELS:
     ft_rows.append({"model": name, **{f"cfg_{k}": v for k, v in cfg.items()},
                     **{f"ft_val_{k}": round(float(v), 4) for k, v in r["val"].items()}})
     print(f"[S10] {name} tuned {cfg} -> val {_fmt(r['val'])}")
+
+# Persist every trained model, not only the metric CSVs. Each checkpoint is a
+# plain state_dict + config so Kaggle users can copy real model files as well.
+_CKPT_DIR = OUT_DIR / "checkpoints"
+try:
+    _CKPT_DIR.mkdir(parents=True, exist_ok=True)
+    _saved_ckpts = []
+    for _name, _mod in TRAINED.items():
+        try:
+            _sd = {k: v.detach().cpu().clone() for k, v in _mod.state_dict().items()}
+            torch.save({"model_name": _name, "state_dict": _sd,
+                        "config": ft_best_cfg.get(_name, {}), "seed": RANDOM_SEED},
+                       _CKPT_DIR / f"{_name}.pt")
+            _saved_ckpts.append(_name)
+        except Exception as _e:
+            print(f"[S10] [skipped] checkpoint for {_name}: "
+                  f"{type(_e).__name__}: {_e}")
+    print(f"[S10] saved {len(_saved_ckpts)} model checkpoints -> {_CKPT_DIR}")
+except Exception as _e:
+    print(f"[S10] [skipped] checkpoint directory {_CKPT_DIR}: "
+          f"{type(_e).__name__}: {_e}")
+
 ft_df = pd.DataFrame(ft_rows)
 ft_df.to_csv(OUT_DIR / "finetune_table.csv", index=False)
 ft_df
@@ -1548,7 +2036,10 @@ for p in _cand:
             try:
                 PRETRAIN_SD = torch.load(p, map_location="cpu", weights_only=True)
             except TypeError:                       # torch < 2.0 has no weights_only
-                PRETRAIN_SD = torch.load(p, map_location="cpu")
+                try:
+                    PRETRAIN_SD = torch.load(p, map_location="cpu", weights_only=False)
+                except TypeError:                   # very old torch: no keyword at all
+                    PRETRAIN_SD = torch.load(p, map_location="cpu")
             PRETRAIN_SD = PRETRAIN_SD.get("model", PRETRAIN_SD) \
                 if isinstance(PRETRAIN_SD, dict) else PRETRAIN_SD
             print("[S10b] found stage1a.pt at", p)
@@ -1581,8 +2072,18 @@ if USE_HF_PRETRAINED and not SMOKE and DEVICE.type == "cuda":
         HF_NAME = HF_CHOICES.get(HF_KEY, HF_CHOICES["chemberta"])
         _trust = {"molformer": True}.get(HF_KEY, False)   # MoLFormer needs remote code
         print(f"[S10c] pretrained LM: {HF_NAME} (DL_HF_MODEL={HF_KEY})")
-        tok = AutoTokenizer.from_pretrained(HF_NAME, trust_remote_code=_trust)
-        enc = AutoModel.from_pretrained(HF_NAME, trust_remote_code=_trust)
+        # Keep public checkpoints truly anonymous: no token lookup, no progress bars.
+        os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+        os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+
+        def _hf_load(cls):
+            try:
+                return cls.from_pretrained(HF_NAME, trust_remote_code=_trust, token=False)
+            except TypeError:      # older transformers does not accept `token`
+                return cls.from_pretrained(HF_NAME, trust_remote_code=_trust)
+
+        tok = _hf_load(AutoTokenizer)
+        enc = _hf_load(AutoModel)
 
         class ChemLMHead(nn.Module):
             def __init__(self, base, out_dim=2, dropout=0.2):
@@ -1620,9 +2121,12 @@ if USE_HF_PRETRAINED and not SMOKE and DEVICE.type == "cuda":
                                 + (Y_REG_MEAN if TASK == "reg" else 0), np.concatenate(ps))
 
         hf_hist = []
-        for stage, (unfreeze, lr, eps) in enumerate([("frozen+head", 0, 1e-3),
-                                                     ("last-2-layers", 2, 2e-5),
-                                                     ("full", 99, 1e-5)], 1):
+        # Tuple order is (mode_name, n_layers_to_unfreeze, learning_rate).
+        # Unpacking these in the wrong order used to pass a string to `unfreeze > 0`
+        # and skip the whole ladder with a TypeError on Kaggle.
+        for stage, (mode, unfreeze, lr) in enumerate([("frozen+head", 0, 1e-3),
+                                                      ("last-2-layers", 2, 2e-5),
+                                                      ("full", 99, 1e-5)], 1):
             for p_ in hf_model.base.parameters():
                 p_.requires_grad = False
             if unfreeze > 0:
@@ -1646,11 +2150,14 @@ if USE_HF_PRETRAINED and not SMOKE and DEVICE.type == "cuda":
                                  if TASK == "cls" else tr_y[i0:i0 + 32])
                     loss.backward(); opt.step()
             m = hf_eval(hf_model)
-            hf_hist.append({"stage": stage, "mode": unfreeze, "lr": lr, **_fmt(m)})
-            print(f"[S10c] stage {stage} ({unfreeze} layers, lr {lr}) -> {_fmt(m)}")
+            hf_hist.append({"stage": stage, "mode": mode, "unfreeze": unfreeze,
+                            "lr": lr, **_fmt(m)})
+            print(f"[S10c] stage {stage} ({mode}, {unfreeze} layers, lr {lr}) -> {_fmt(m)}")
         pd.DataFrame(hf_hist).to_csv(OUT_DIR / "hf_finetune_ladder.csv", index=False)
     except Exception as e:
+        import traceback
         print("[S10c] [skipped]", type(e).__name__, e)
+        print("[S10c] traceback tail:\n" + traceback.format_exc()[-1500:])
 else:
     print("[S10c] HF pretrained fine-tune disabled (set DL_USE_HF=1 on a GPU machine; "
           "DL_HF_MODEL=chemberta|chemberta2|chemberta3|molformer). "
@@ -1727,13 +2234,19 @@ CV_SRC = r'''
 # ## 11. Five-Fold GroupKFold Cross-Validation (scaffold-grouped, tuned configs)
 from sklearn.model_selection import GroupKFold
 
-CV_FOLDS = 2 if (SMOKE or FAST) else 5
-CV_EPOCHS = 3 if SMOKE else (8 if FAST else None)
+CV_FOLDS = max(2, int(os.environ.get("DL_CV_FOLDS", 2 if (SMOKE or FAST) else 5)))
+_CV_EPOCHS_ENV = os.environ.get("DL_CV_EPOCHS")
+CV_EPOCHS = (max(1, int(_CV_EPOCHS_ENV)) if _CV_EPOCHS_ENV
+             else (3 if SMOKE else (8 if FAST else None)))
 CV_MODELS = list(DL_MODELS)[:3] if SMOKE else list(DL_MODELS)   # trim to save time
 groups_trva = scaffolds_all[tr_va_idx]
 folds = list(GroupKFold(n_splits=CV_FOLDS).split(
     np.zeros(len(groups_trva)), groups=groups_trva))
-print("[S11] fold val sizes:", [len(va) for _, va in folds])
+_fold_info = [{"fold": k, "n_train": int(len(trr)), "n_val": int(len(var)),
+               "n_val_scaffolds": int(len(set(groups_trva[var].tolist())))}
+              for k, (trr, var) in enumerate(folds)]
+print(f"[S11] {CV_FOLDS}-fold GroupKFold on {len(tr_va_idx)} train+val compounds "
+      f"(scaffold groups; official test never used) | folds={_fold_info}")
 
 jobs = [{"key": f"{name}#{k}", "name": name, "fold": k, "rows": (tr_va_idx[trr], tr_va_idx[var])}
         for name in CV_MODELS for k, (trr, var) in enumerate(folds)]
@@ -1745,9 +2258,19 @@ def run_fold(job, device_id):
                   hidden=cfg.get("hidden"), dropout=cfg.get("dropout"), batch=cfg.get("batch"),
                   verbose=False, device=(DEVICES[device_id] if DEVICE.type == "cuda" else DEVICE))
     return {"key": job["key"], "name": job["name"], "fold": job["fold"],
+            "n_train": int(len(job["rows"][0])), "n_val": int(len(job["rows"][1])),
+            "n_val_scaffolds": int(len(set(scaffolds_all[job["rows"][1]].tolist()))),
             "val": r["val"], "epochs_run": r["epochs_run"]}
 
 cv_res = run_parallel(run_fold, jobs)
+cv_fold_rows = [{"model": r["name"], "fold": r["fold"],
+                 "n_train": r["n_train"], "n_val": r["n_val"],
+                 "n_val_scaffolds": r["n_val_scaffolds"],
+                 "epochs_run": r["epochs_run"],
+                 **{f"val_{k}": round(float(v), 4) for k, v in r["val"].items()}}
+                for r in cv_res]
+cv_folds_df = pd.DataFrame(cv_fold_rows)
+cv_folds_df.to_csv(OUT_DIR / "cv_folds.csv", index=False)
 cv_rows = []
 for name in CV_MODELS:
     vals = [r["val"][PRIMARY_METRIC] for r in cv_res if r["name"] == name]
@@ -1758,7 +2281,8 @@ for name in CV_MODELS:
 cv_df = pd.DataFrame(cv_rows).sort_values(
     f"cv_{PRIMARY_METRIC}_mean", ascending=(TASK == "reg")).reset_index(drop=True)
 cv_df.to_csv(OUT_DIR / "cv_table.csv", index=False)
-print("[S11] CV mean±std (validation folds only — test still untouched)")
+print(f"[S11] CV mean±std over {CV_FOLDS} scaffold-grouped folds "
+      "(test still untouched); per-fold detail -> cv_folds.csv")
 cv_df
 '''
 
@@ -1766,8 +2290,9 @@ YRAND_SRC = r'''
 # ## 12. Y-Randomization — 10 shuffled-label retrains (Part_9 protocol; sanity check ONLY)
 from sklearn.utils import shuffle as sk_shuffle
 
-YRAND_N = 2 if (SMOKE or FAST) else 10
-YRAND_EPOCHS = 3 if SMOKE else (8 if FAST else 100)
+YRAND_N = max(1, int(os.environ.get("DL_YRAND_N", 2 if (SMOKE or FAST) else 10)))
+YRAND_EPOCHS = max(1, int(os.environ.get("DL_YRAND_EPOCHS",
+                                         3 if SMOKE else (8 if FAST else 100))))
 YRAND_MODELS = (list(DL_MODELS)[:1] if SMOKE
                 else list(cv_df["model"])[:2] if len(cv_df) else list(DL_MODELS)[:2])
 
@@ -1801,7 +2326,7 @@ yr_agg
 
 TEST_SRC = r'''
 # ## 13. Final Test Evaluation — scored exactly ONCE, with bootstrap 95% CI
-BOOTS = 200 if SMOKE else (300 if FAST else 2000)
+BOOTS = max(20, int(os.environ.get("DL_BOOTS", 200 if SMOKE else (300 if FAST else 2000))))
 assert "final_eval_done" not in globals(), "test scored twice — run this cell once"
 final_eval_done = True
 
@@ -1815,6 +2340,20 @@ final = fit_model(best_name, tr_idx, va_idx, epochs=EPOCHS, lr=cfg.get("lr", 1e-
                   batch=cfg.get("batch"), verbose=False)
 final_model = final["model"]
 kind = final["kind"]
+
+# Also save the exact model used for the single test evaluation.
+try:
+    _CKPT_DIR = OUT_DIR / "checkpoints"
+    _CKPT_DIR.mkdir(parents=True, exist_ok=True)
+    torch.save({"model_name": best_name, "selection": "CV (validation-only)",
+                "state_dict": {k: v.detach().cpu().clone()
+                               for k, v in final_model.state_dict().items()},
+                "config": cfg, "seed": RANDOM_SEED},
+               _CKPT_DIR / f"{best_name}_final.pt")
+    print(f"[S13] saved final model checkpoint -> {_CKPT_DIR / f'{best_name}_final.pt'}")
+except Exception as _e:
+    print(f"[S13] [skipped] final checkpoint: {type(_e).__name__}: {_e}")
+
 te_rows = np.asarray(test_idx)[:24] if SMOKE else np.asarray(test_idx)
 if kind == "graph":
     te_ds = _graph_batch_y(te_rows, _y_task(), DL_MODELS[best_name][2])
@@ -1885,10 +2424,25 @@ RUN_RECORD = {
     "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
     "device": str(DEVICE), "n_gpus": N_GPUS,
     "split_sizes": {"train": int(len(tr_idx)), "val": int(len(va_idx)), "test": int(len(test_idx))},
+    "split_audit": {
+        "near_duplicate_rule": "Morgan r2/1024 Tanimoto, max similarity to any train compound",
+        "val_rows_with_train_sim_ge_0.95": int((_val_sim >= 0.95).sum()),
+        "val_rows_with_train_sim_ge_0.90": int((_val_sim >= 0.90).sum()),
+        "test_rows_with_train_sim_ge_0.95": int((_test_sim >= 0.95).sum()),
+        "test_rows_with_train_sim_ge_0.90": int((_test_sim >= 0.90).sum()),
+        "val_max_train_sim_median": round(float(np.median(_val_sim)), 4),
+        "test_max_train_sim_median": round(float(np.median(_test_sim)), 4),
+        "scaffold_overlap_train_val": int(len(_scaf_tr & _scaf_va)),
+        "scaffold_overlap_train_test": int(len(_scaf_tr & _scaf_te)),
+    },
     "models": sorted(DL_MODELS),
     "baseline": baseline_rows,
     "finetune_cfg": ft_best_cfg,
     "cv": cv_rows,
+    "cv_folds": cv_fold_rows,
+    "cv_protocol": {"type": "GroupKFold", "folds": int(CV_FOLDS),
+                    "groups": "Murcko scaffolds",
+                    "scope": "train+val only (official test never used)"},
     "yrand_mean": {r["model"]: {"mean": round(float(r["mean"]), 4),
                                 "std": round(float(r["std"]), 4)} for _, r in yr_agg.iterrows()},
     "final_model": best_name,
@@ -1921,32 +2475,93 @@ SCREEN_SRC = r'''
 # Morgan r=3/512 vs train set; median screen<->train sim was 0.217 -> ~99.4% out-of-domain).
 RUN_SCREENING = os.environ.get("DL_RUN_SCREENING", "1") == "1"   # ON by default; set 0 to skip
 AD_CUT, AD_CUT_STRICT = 0.40, 0.52            # from 00_data/config/cuts.json
+_cut_paths = [Path("data/cuts.json"), Path("../data/cuts.json"),
+              Path("cuts.json"), Path("../cuts.json"),
+              Path("00_data/config/cuts.json"), Path("../00_data/config/cuts.json"),
+              Path("/content/00_data/config/cuts.json")]
+_cut_paths += [Path(p) for p in _glob.glob("/kaggle/input/**/cuts.json", recursive=True)]
 try:
-    _cut_paths = [Path("../00_data/config/cuts.json"), Path("00_data/config/cuts.json"),
-                  Path("/content/00_data/config/cuts.json")]
-    _cuts = json.load(open(next(p for p in _cut_paths if p.exists())))
-    AD_CUT, AD_CUT_STRICT = float(_cuts.get("ad_cut", AD_CUT)), float(_cuts.get("ad_cut_strict", AD_CUT_STRICT))
-except Exception:
-    pass
+    # No user upload needed: verified public mirror of the canonical cuts file
+    # (root-level cuts.json on main is an older copy without ad_cut_strict).
+    _cut_paths.append(Path(resolve_data("cuts.json", ["00_data/config/cuts.json"], min_bytes=100)))
+except Exception as _e:
+    print("[S15] cuts.json remote fallback unavailable:", _e)
+for _p in _cut_paths:
+    if _p.is_file():
+        try:
+            _cuts = json.load(open(_p))
+            AD_CUT = float(_cuts.get("ad_cut", AD_CUT))
+            AD_CUT_STRICT = float(_cuts.get("ad_cut_strict", AD_CUT_STRICT))
+            print(f"[S15] cuts from {_p}: {AD_CUT} / {AD_CUT_STRICT}")
+        except Exception as _e:
+            print("[S15] cuts.json unreadable:", _e)
+        break
 
 if RUN_SCREENING and not SMOKE and not FAST:
     from rdkit import DataStructs
     from rdkit.Chem import rdFingerprintGenerator
     from IPython.display import display
 
-    _sc = None
-    for c in ["../00_data/screening/screening_results.csv",
-              "00_data/screening/screening_results.csv",
-              "/content/00_data/screening/screening_results.csv",
-              # Arjun sir's original public repo (source of the COCONUT screen)
-              "https://raw.githubusercontent.com/arjunpahi/Natural_MDM2_Inhibitor_Discovery_using_ML/main/Part_8/screening_results.csv"]:
-        try:
-            _sc = pd.read_csv(c); print("[S15] loaded:", c); break
-        except Exception:
-            continue
-    assert _sc is not None, "screening CSV not found (local or GitHub fallback)"
-    sc_smiles = _sc["canonical_smiles"].astype(str).tolist()
-    print(f"[S15] screening rows: {len(sc_smiles):,}")
+    # screening library: local -> /kaggle/input/<dataset>/... -> cached download
+    _sc_path = resolve_data(
+        "screening_results.csv",
+        # Canonical single-source path first, then the legacy Part_8 path.
+        ["00_data/screening/screening_results.csv",
+         "Part_8/screening_results.csv"],
+        min_bytes=100_000,
+        extra_local=["../00_data/screening/screening_results.csv",
+                     "00_data/screening/screening_results.csv",
+                     "../Part_8/screening_results.csv",
+                     "Part_8/screening_results.csv"],
+    )
+    _sc = pd.read_csv(_sc_path, low_memory=False)
+    print("[S15] loaded:", _sc_path)
+    _sc_limit = int(os.environ.get("DL_SCREEN_LIMIT", "0") or 0)
+    if _sc_limit > 0 and len(_sc) > _sc_limit:
+        print(f"[S15] DL_SCREEN_LIMIT={_sc_limit}: using the first {_sc_limit:,} "
+              f"of {len(_sc):,} rows (debug/profile only; not a full screen)")
+        _sc = _sc.head(_sc_limit).copy()
+    _smi_col = next((c for c in ("canonical_smiles", "smiles", "smiles_canonical", "SMILES")
+                     if c in _sc.columns), None)
+    assert _smi_col, f"[S15] no SMILES column in {_sc_path}; columns={list(_sc.columns)[:8]}"
+    _id_col = next((c for c in ("identifier", "id", "coconut_id", "name")
+                    if c in _sc.columns), None)
+    if _id_col is None:
+        _sc["identifier"] = [f"SCREEN_{i:06d}" for i in range(len(_sc))]
+        _id_col = "identifier"
+    from rdkit.Chem.Scaffolds import MurckoScaffold as _Murcko
+    sc_smiles = _sc[_smi_col].astype(str).str.strip().tolist()
+    _canon, _scaf, _valid = [], [], []
+    for _s in sc_smiles:
+        _m = Chem.MolFromSmiles(_s) if _s else None
+        _valid.append(_m is not None)
+        _canon.append(Chem.MolToSmiles(_m) if _m is not None else None)
+        _scaf.append(_Murcko.MurckoScaffoldSmiles(mol=_m, includeChirality=False)
+                     if _m is not None else None)
+    _sc = _sc.copy()
+    _sc["canonical_key"] = _canon
+    _sc["parent_id"] = _sc[_id_col].astype(str).str.strip().str.replace(
+        r"\.\d+$", "", regex=True)
+    _sc["murcko_scaffold"] = _scaf
+    _sc["valid_smiles"] = _valid
+    _sc["duplicate_group_size"] = _sc.groupby(
+        "canonical_key", dropna=False)["canonical_key"].transform("size")
+    _train_canon = set()
+    for _s in [smiles_all[i] for i in tr_idx]:
+        _m = Chem.MolFromSmiles(_s)
+        if _m is not None:
+            _train_canon.add(Chem.MolToSmiles(_m))
+    _train_scaf = {scaffolds_all[i] for i in tr_idx}
+    _sc["training_exact_match"] = _sc["canonical_key"].isin(_train_canon)
+    _sc["training_scaffold_match"] = _sc["murcko_scaffold"].isin(_train_scaf)
+    print(f"[S15] rows {len(_sc):,} | valid SMILES {int(sum(_valid)):,} | "
+          f"unique canonical {_sc['canonical_key'].nunique():,} | "
+          f"unique parents {_sc['parent_id'].nunique():,} | "
+          f"duplicate parent rows {int(len(_sc) - _sc['parent_id'].nunique()):,}")
+    print(f"[S15] training overlap: exact canonical "
+          f"{int(_sc['training_exact_match'].sum()):,} rows | shared Murcko scaffold "
+          f"{int(_sc['training_scaffold_match'].sum()):,} rows "
+          "(scaffold overlap = analogue proximity, not label leakage)")
 
     # --- Tanimoto AD (Morgan r=3/512, independent of the model's own features) ---
     _gen = rdFingerprintGenerator.GetMorganGenerator(radius=3, fpSize=512)
@@ -1979,19 +2594,31 @@ if RUN_SCREENING and not SMOKE and not FAST:
                     if _fp is None:
                         continue
                     g.fp = torch.tensor(_fpdense([_fp], FP_DIM)[0]).unsqueeze(0)
+                # predict() reads batch.y for every graph; unlabeled screen rows
+                # still need a placeholder target or PyG collates y=None.
+                g.y = torch.zeros(1, dtype=torch.float32)
                 use.append(g); keep_pos.append(j)
         else:
+            keep_pos = [j for j, _m in enumerate(chunk_mols) if _m is not None]
             if fkey == "fp":
-                feats = np.stack([_fpdense([_make_fp(_m)], FP_DIM)[0] for _m in chunk_mols])
+                _fp_list, _keep2 = [], []
+                for j in keep_pos:
+                    _f = _make_fp(chunk_mols[j])
+                    if _f is not None:
+                        _keep2.append(j); _fp_list.append(_f)
+                keep_pos = _keep2
+                feats = (np.stack([_fpdense([_f], FP_DIM)[0] for _f in _fp_list])
+                         if _fp_list else np.zeros((0, FP_DIM)))
             elif fkey == "desc":
-                feats = desc_scaler.transform(
-                    np.nan_to_num(np.array([_desc_row(_m) for _m in chunk_mols],
+                feats = (desc_scaler.transform(
+                    np.nan_to_num(np.array([_desc_row(chunk_mols[j]) for j in keep_pos],
                                            dtype=np.float32)))
-            else:  # chars
+                    if keep_pos else np.zeros((0, FEATS["desc"].shape[1])))
+            else:  # chars: invalid SMILES are still encodable; model handles them
+                keep_pos = list(range(len(chunk_idx)))
                 feats = encode_smiles(chunk_smiles)
             use = TensorDataset(torch.tensor(np.asarray(feats)),
-                                torch.zeros(len(chunk_idx)))
-            keep_pos = list(range(len(chunk_idx)))
+                                torch.zeros(len(keep_pos)))
 
         probs = np.zeros(len(chunk_idx))
         if len(use):
@@ -2015,12 +2642,103 @@ if RUN_SCREENING and not SMOKE and not FAST:
     out = _sc.copy()
     out["dl_pred"] = np.round(sc_prob, 4)
     out["ad_score"] = np.round(sc_ad, 4)
-    out["AD"] = sc_ad >= AD_CUT
-    out["AD_strict"] = sc_ad >= AD_CUT_STRICT
+    out["AD"] = out["ad_score"] >= AD_CUT
+    out["AD_strict"] = out["ad_score"] >= AD_CUT_STRICT
+    # Novelty: exclude exact training molecules and near-duplicates (r3/512 proxy).
+    out["near_training"] = out["ad_score"] >= 0.95
+    out["novel"] = out["valid_smiles"] & (~out["training_exact_match"]) & (~out["near_training"])
+    # Shortlist gate is the STRICT applicability domain (maxT >= ad_cut_strict),
+    # not the loose AD cut. Rows outside strict AD are hypotheses only and are
+    # never promoted into the ranking shortlist.
+    out["keep_shortlist"] = out["AD_strict"] & out["novel"]
     out.to_csv(OUT_DIR / "screening_dl_predictions.csv", index=False)
+
+    # RAW rows look like copies of one another: stereoisomers/analogues share a
+    # stereo-blind graph featurisation, so they get the same score. Publish an
+    # explicit one-row-per-parent view for ranking; keep the raw file for audit.
+    _ranked = out.sort_values(["dl_pred", "ad_score"], ascending=False)
+    _canon_unique = _ranked.drop_duplicates("canonical_key", keep="first")
+    _parent_unique = _canon_unique.drop_duplicates("parent_id", keep="first")
+    _parent_unique.to_csv(OUT_DIR / "screening_dl_predictions_unique.csv", index=False)
+    _dup_score_groups = int((out.groupby("dl_pred")["canonical_key"].nunique() > 1).sum())
+    print(f"[S15] raw {len(out):,} rows -> {len(_canon_unique):,} unique canonical SMILES "
+          f"-> {len(_parent_unique):,} unique parents; "
+          f"{_dup_score_groups:,} scores are shared by >1 distinct structure "
+          "(stereo-blind features; use the *_unique.csv / shortlist for ranking)")
+
+    # Deduplicate before ranking: parent -> Murcko scaffold, best score kept.
+    _pool = out[out["keep_shortlist"]].sort_values(
+        ["dl_pred", "ad_score"], ascending=False)
+    _short_parents = _pool.drop_duplicates("parent_id", keep="first")
+    _short = _short_parents.drop_duplicates("murcko_scaffold", keep="first").copy()
+    _short["rank"] = np.arange(1, len(_short) + 1)
+    _short["caveat"] = "computational hypothesis; not assay-validated"
+    if "canonical_smiles" not in _short.columns:
+        _short["canonical_smiles"] = _short[_smi_col]
+    _short_cols = ["rank", "identifier", "parent_id", "canonical_smiles", "dl_pred",
+                   "ad_score", "AD", "AD_strict", "duplicate_group_size",
+                   "murcko_scaffold", "caveat"]
+    _short[_short_cols].head(500).to_csv(OUT_DIR / "screening_dl_shortlist.csv", index=False)
+
+    _funnel = [
+        ("00_raw_rows", int(len(out))),
+        ("01_valid_smiles", int(out["valid_smiles"].sum())),
+        ("02_unique_canonical", int(out["canonical_key"].nunique())),
+        ("03_unique_parents", int(out["parent_id"].nunique())),
+        ("04_training_exact_rows_excluded", int(out["training_exact_match"].sum())),
+        ("05_near_training_rows_excluded", int(out["near_training"].sum())),
+        ("06_novel_rows", int(out["novel"].sum())),
+        ("07_in_domain_rows", int(out["AD"].sum())),
+        ("08_strict_AD_and_novel_rows", int(out["keep_shortlist"].sum())),
+        ("09_shortlist_unique_parents", int(len(_short_parents))),
+        ("10_shortlist_unique_scaffolds", int(len(_short))),
+    ]
+    pd.DataFrame(_funnel, columns=["stage", "rows"]).to_csv(
+        OUT_DIR / "screening_dl_funnel.csv", index=False)
+    _summary = {
+        "screening_csv": str(_sc_path),
+        "rows": int(len(out)),
+        "valid_smiles_rows": int(out["valid_smiles"].sum()),
+        "unique_canonical_smiles": int(out["canonical_key"].nunique()),
+        "unique_parents": int(out["parent_id"].nunique()),
+        "duplicate_parent_rows": int(len(out) - out["parent_id"].nunique()),
+        "duplicate_canonical_rows": int(len(out) - out["canonical_key"].nunique()),
+        "unique_parent_rows_written": int(len(_parent_unique)),
+        "scores_shared_by_multiple_structures": _dup_score_groups,
+        "training_exact_match_rows": int(out["training_exact_match"].sum()),
+        "training_scaffold_match_rows": int(out["training_scaffold_match"].sum()),
+        "near_training_rows": int(out["near_training"].sum()),
+        "ad_cut": AD_CUT, "ad_cut_strict": AD_CUT_STRICT,
+        "in_domain_rows": int(out["AD"].sum()),
+        "in_domain_strict_rows": int(out["AD_strict"].sum()),
+        "shortlist_ad_gate": "AD_strict",
+        "in_domain_and_novel_rows": int(out["keep_shortlist"].sum()),  # strict AD only
+        "shortlist_unique_parents": int(len(_short_parents)),
+        "shortlist_unique_scaffolds": int(len(_short)),
+        "final_model": best_name,
+        "caveat": "Computational hypotheses only, not assay-validated hits. "
+                  "Raw rows include stereoisomer/analogue copies with identical "
+                  "predictions because featurisation is stereo-blind. Rank from "
+                  "screening_dl_predictions_unique.csv (one row per parent) or the "
+                  "shortlist (one row per Murcko scaffold), never from raw rows. "
+                  "Training matches/near-duplicates are excluded; always report AD columns.",
+    }
+    (OUT_DIR / "screening_dl_summary.json").write_text(json.dumps(_summary, indent=2))
     print(f"[S15] AD coverage: {out['AD'].mean():.1%} (strict {out['AD_strict'].mean():.1%}) "
           "— most of COCONUT is extrapolation; predictions there are hypotheses, not hits")
-    display(out.sort_values("dl_pred", ascending=False).head(10))
+    print(f"[S15] dedup funnel -> {OUT_DIR / 'screening_dl_funnel.csv'}")
+    print(f"[S15] shortlist (STRICT AD + novel): {min(500, len(_short)):,} unique scaffolds "
+          f"(of {len(_short_parents):,} strict-AD+novel parents) -> {OUT_DIR / 'screening_dl_shortlist.csv'}")
+    print(f"[S15] one-row-per-parent ranking file -> {OUT_DIR / 'screening_dl_predictions_unique.csv'}")
+    # Always print the top 30 to stdout so Kaggle/Colab terminal output is useful
+    # even when the notebook UI does not render a DataFrame display.
+    _top = _short[_short_cols].head(30)
+    print(f"[S15] TOP 30 SHORTLIST (strict AD={AD_CUT_STRICT}, novel, one row per scaffold):")
+    if len(_top):
+        print(_top.drop(columns=["caveat"]).to_string(index=False))
+    else:
+        print("(no rows passed strict AD + novelty; do not relax the gate just to fill the list)")
+    display(_top)
 else:
     print(f"[S15] skipped (RUN_SCREENING={RUN_SCREENING}, SMOKE={SMOKE}, FAST={FAST}; "
           "set DL_RUN_SCREENING=1 for the full 154k screen, 0 to silence this)")
@@ -2186,8 +2904,10 @@ Read this before running anything. This notebook adds **self-supervised pretrain
    data, not labels — then transfers that knowledge to the task.
 2. **Why it is leak-free here.** Pretraining uses a **standard open-source unlabeled
    chemistry corpus** downloaded and cached locally — **not** the COCONUT screening library.
-   Default: `DL_PRETRAIN_SOURCE=zinc250k` (250k drug-like SMILES, DeepChem/public mirror).
-   Options: `zinc250k`, `chembl_small`, or a custom path/URL; `coconut` is available only
+   Default: `DL_PRETRAIN_SOURCE=auto` — external free corpora only (ZINC250k mirror in this
+   repo, NPASS, NP Atlas, LOTUS, NP-MRD). Arjun sir's repo has no pretraining corpus.
+   Options: `zinc250k`, `npass_natural`, `np_atlas`, `lotus`, `npmrd`,
+   `new_method_curated` (opt-in), `chembl_small`, or a custom path/URL; `coconut` only
    if explicitly requested. MDM2 labels never enter the pretraining loss.
 3. **MolCLR augmentations (Wang et al., Nature Machine Intelligence 2022).** Two random
    views per molecule: atom masking (15%), bond deletion (15%), subgraph removal (25%).
@@ -2212,6 +2932,25 @@ Read this before running anything. This notebook adds **self-supervised pretrain
     `prediction / prob_class_0 / prob_class_1` schema as `screening_results.csv`;
     `test_predictions.csv` saved at the end.
 '''
+
+# Shared Kaggle/local banner for DL 02-05. DL 01 already carries this paragraph
+# inside its own subtitle; keeping one constant avoids five diverging copies.
+KAGGLE_MD = (
+    "\n\n**Kaggle / local:** this notebook is self-contained. Upload only this `.ipynb` and "
+    "Run All: it downloads the 645-row training table, the 154,647-row screening library "
+    "and `cuts.json` from public GitHub mirrors (canonical `00_data/...` first, legacy "
+    "`Part_2`/`Part_8` second), then caches them under `data/`. No repo folder is required. "
+    "On a local PC the same resolver prefers the files already in this checkout. For an "
+    "offline Kaggle run, attach any dataset containing those CSVs under `/kaggle/input/`. "
+    "The full profile runs 5-fold scaffold-grouped CV, Y-randomization, one test score and "
+    "the 154k screen; set `DL_FAST=1` for a CPU-friendly reduced run."
+)
+
+KAGGLE_PRETRAIN_MD = (
+    " DL 05 additionally downloads/caches an unlabeled pretraining corpus (ZINC250k by "
+    "default); point `DL_PRETRAIN_SOURCE` at a local file or `/kaggle/input/` path if you "
+    "prefer an offline corpus."
+)
 
 NB_TITLES = {
     "dl01": {
@@ -2238,6 +2977,14 @@ NB_TITLES = {
                      "(Active/Inactive) · `pIC50 = −log10(IC50 M)` · MW/HBA/HBD/logP · `ro5_fulfilled`.\n\n"
                      "**No fingerprints in this notebook** — molecular graphs, descriptors and raw SMILES "
                      "only. Fingerprints live in DL 02 (Morgan) and DL 03 (MACCS).\n\n"
+                     "**Kaggle / local:** this notebook is self-contained. Upload only this `.ipynb` and "
+                     "Run All: it downloads the 645-row training table, the 154,647-row screening library "
+                     "and `cuts.json` from public GitHub mirrors (canonical `00_data/...` first, legacy "
+                     "`Part_2`/`Part_8` second), then caches them under `data/`. No repo folder is required. "
+                     "On a local PC the same resolver prefers the files already in this checkout. For an "
+                     "offline Kaggle run, attach any dataset containing those CSVs under `/kaggle/input/`. "
+                     "The full profile runs 5-fold scaffold-grouped CV, Y-randomization, one test score and "
+                     "the 154k screen; set `DL_FAST=1` for a CPU-friendly reduced run.\n\n"
                      "*Style: Arjun-sir stepwise format. Models [ADAPTED] from `02_gnn_models/` and "
                      "Part_22; protocol mirrors the Part_9/20/22 guardrails.*"),
     },
@@ -2331,7 +3078,7 @@ NB_TITLES = {
                      "open-source corpus before MDM2 fine-tuning; no pretrained weights ever see the 645 "
                      "labels (project rule), so it is honest by construction.\n\n"
                      "**Data:** 645 MDM2-p53 inhibitors (`00_data/training/ro5_properties_filtered.csv`, "
-                     "343 Active) + unlabeled pretraining corpus (`DL_PRETRAIN_SOURCE=zinc250k` default, cached) · "
+                     "343 Active) + external unlabeled chemistry corpus (`DL_PRETRAIN_SOURCE=auto`: ZINC/NPASS/NP Atlas/LOTUS/NP-MRD, cached) · "
                      "**Task:** classification ROC-AUC by default (`DL_TASK=reg` for pIC50)\n\n"
                      "**Original repository:** `Natural_MDM2_Inhibitor_Discovery_using_ML/` (in this "
                      "repo) — Arjun sir's project, cloned 2026-09-07 from "
@@ -2858,7 +3605,9 @@ if EXTRA_ON and os.environ.get("DL_UNCERTAINTY", "0") == "1" and len(base_df):
                            torch.tensor(_y_task())[torch.tensor(va_idx)]))
     va_ld = make_loader(va_ds, BATCH_ARRAY if best_kind == "array" else BATCH_GRAPH,
                         False, best_kind)
-    peers = [n for n in TRAINED if DL_MODELS[n][1] == best_kind][:3] or [best_name]
+    # Same feature matrix only: a "desc" model cannot read a "chars"/"fp" batch.
+    peers = [n for n in TRAINED if DL_MODELS[n][1] == best_kind
+             and DL_MODELS[n][2] == best_fkey][:3] or [best_name]
     _, y_true = predict(TRAINED[best_name], va_ld, best_kind, DEVICE)
     preds = [predict(TRAINED[n], va_ld, best_kind, DEVICE)[1] for n in peers]
     ens = np.mean(np.stack(preds), axis=0)
@@ -2933,7 +3682,12 @@ def build(nb_id):
     num = meta["num"]
     title_short = meta["title"].splitlines()[0].lstrip("# ")
     base = {"NB_ID": nb_id, "NB_NUM": num, "NB_TITLE_SHORT": title_short}
-    cells = [md_cell(meta["title"] + meta["subtitle"])]
+    title_md = meta["title"] + meta["subtitle"]
+    if nb_id != "dl01":
+        title_md += KAGGLE_MD
+        if nb_id == "dl05":
+            title_md += KAGGLE_PRETRAIN_MD
+    cells = [md_cell(title_md)]
 
     # 1. chemistry primer
     if nb_id == "dl01":
