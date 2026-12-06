@@ -264,8 +264,11 @@ def resolve_data(name, url_paths, min_bytes=1024, extra_local=()):
         raise FileNotFoundError(
             f"DL_OFFLINE=1 but {name} was not found locally. Tried:\n  " +
             "\n  ".join(tried) + "\nPut the CSV in ./data/ or ./00_data/.")
-    for base in GH_MIRRORS:
-        for rel in url_paths:
+    # Path-major order: try the canonical 00_data/... layout on every mirror
+    # before falling back to a legacy Part_2/Part_8 path. Mirror-major order
+    # would let Arjun's Part_2 win before the canonical branch is even tried.
+    for rel in url_paths:
+        for base in GH_MIRRORS:
             url = f"{base}/{rel}"
             for attempt in (1, 2):
                 try:
